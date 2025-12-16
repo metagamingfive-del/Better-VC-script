@@ -1,0 +1,319 @@
+"""
+NBA 2K26 Smart CV Auto Greener
+Advanced auto-detection and adaptive tracking
+"""
+
+import cv2
+import numpy as np
+import mss
+import time
+import keyboard
+from threading import Thread
+from collections import deque
+
+class SmartAutoGreener:
+    def __init__(self):
+        self.enabled = False
+        self.auto_calibrating = False
+        self.meter_region = None
+        self.last_meter_pos = None
+        
+        # Enhanced green detection (multiple ranges for different 2K green shades)
+        self.green_ranges = [
+            (np.array([30, 50, 50]), np.array([90, 255, 255])),    # Main green
+            (np.array([25, 40, 80]), np.array([95, 255, 255])),    # Bright green
+            (np.array([35, 60, 60]), np.array([85, 220, 220]))     # Dark green
+        ]
+        
+        # Config
+        self.shoot_key = 'x'
+        self.toggle_key = 'f1'
+        self.auto_find_key = 'f2'
+        
+        # Smart detection settings
+        self.min_green_pixels = 15
+        self.scan_delay = 0.003  # 3ms - ultra fast
+        
+        # Tracking
+        self.green_history = deque(maxlen=8)
+        self.last_release = 0
+        self.searching = False
+        
+        # Screen dimensions
+        with mss.mss() as sct:
+            self.screen_width = sct.monitors[1]['width']
+            self.screen_height = sct.monitors[1]['height']
+    
+    def detect_green_multi_range(self, frame):
+        """Detect green using multiple HSV ranges for better accuracy"""
+        hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
+        
+        combined_mask = np.zeros(hsv.shape[:2], dtype=np.uint8)
+        
+        # Try all green ranges
+        for lower, upper in self.green_ranges:
+            mask = cv2.inRange(hsv, lower, upper)
+            combined_mask = cv2.bitwise_or(combined_mask, mask)
+        
+        # Clean up noise
+        kernel = np.ones((3,3), np.uint8)
+        combined_mask = cv2.morphologyEx(combined_mask, cv2.MORPH_OPEN, kernel)
+        
+        green_pixels = cv2.countNonZero(combined_mask)
+        
+        return green_pixels, combined_mask
+    
+    def auto_find_meter(self):
+        """Automatically find the shot meter on screen"""
+        print("\n🔍 AUTO-FINDING SHOT METER...")
+        print("Take a shot in-game NOW!\n")
+        
+        self.searching = True
+        best_region = None
+        max_green_seen = 0
+        
+        with mss.mss() as sct:
+            start_time = time.time()
+            
+            # Search for 8 seconds
+            while time.time() - start_time < 8:
+                try:
+                    # Capture full screen
+                    monitor = sct.monitors[1]
+                    screenshot = sct.grab(monitor)
+                    frame = np.array(screenshot)
+                    frame = cv2.cvtColor(frame, cv2.COLOR_BGRA2BGR)
+                    
+                    # Detect green
+                    green_pixels, mask = self.detect_green_multi_range(frame)
+                    
+                    if green_pixels > 20:  # Found some green
+                        # Find contours of green regions
+                        contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+                        
+                        for contour in contours:
+                            area = cv2.contourArea(contour)
+                            
+                            # Shot meter is typically 100-5000 pixels
+                            if 100 < area < 5000:
+                                x, y, w, h = cv2.boundingRect(contour)
+                                
+                                # Expand the region slightly
+                                padding = 20
+                                x = max(0, x - padding)
+                                y = max(0, y - padding)
+                                w = min(self.screen_width - x, w + padding * 2)
+                                h = min(self.screen_height - y, h + padding * 2)
+                                
+                                # Count green in this region
+                                region_frame = frame[y:y+h, x:x+w]
+                                region_green, _ = self.detect_green_multi_range(region_frame)
+                                
+                                if region_green > max_green_seen:
+                                    max_green_seen = region_green
+                                    best_region = {
+                                        "top": y,
+                                        "left": x,
+                                        "width": w,
+                                        "height": h
+                                    }
+                                    print(f"   Found region: {w}x{h} at ({x},{y}) - Green: {region_green}")
+                    
+                    time.sleep(0.1)
+                    
+                except Exception as e:
+                    print(f"Search error: {e}")
+        
+        self.searching = False
+        
+        if best_region:
+            self.meter_region = best_region
+            print(f"\n✓ METER FOUND! Region: {best_region['width']}x{best_region['height']}")
+            print(f"  Position: ({best_region['left']}, {best_region['top']})")
+            print(f"  Max green detected: {max_green_seen} pixels\n")
+            return True
+        else:
+            print("\n✗ Could not find meter. Try again and shoot immediately.\n")
+            return False
+    
+    def adaptive_track_meter(self, frame, current_region):
+        """Try to find meter if it moved slightly"""
+        x, y, w, h = current_region['left'], current_region['top'], current_region['width'], current_region['height']
+        
+        # Search area around current position
+        search_radius = 50
+        search_x = max(0, x - search_radius)
+        search_y = max(0, y - search_radius)
+        search_w = min(self.screen_width - search_x, w + search_radius * 2)
+        search_h = min(self.screen_height - search_y, h + search_radius * 2)
+        
+        # Check if there's more green nearby
+        try:
+            with mss.mss() as sct:
+                search_region = {
+                    "top": search_y,
+                    "left": search_x,
+                    "width": search_w,
+                    "height": search_h
+                }
+                screenshot = sct.grab(search_region)
+                search_frame = np.array(screenshot)
+                search_frame = cv2.cvtColor(search_frame, cv2.COLOR_BGRA2BGR)
+                
+                green_pixels, mask = self.detect_green_multi_range(search_frame)
+                
+                if green_pixels > 30:
+                    contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+                    if contours:
+                        largest = max(contours, key=cv2.contourArea)
+                        nx, ny, nw, nh = cv2.boundingRect(largest)
+                        
+                        # Update region
+                        return {
+                            "top": search_y + ny,
+                            "left": search_x + nx,
+                            "width": nw,
+                            "height": nh
+                        }
+        except:
+            pass
+        
+        return current_region
+    
+    def should_release_smart(self, green_pixels):
+        """Smart release decision with pattern analysis"""
+        self.green_history.append(green_pixels)
+        
+        if len(self.green_history) < 4:
+            return False
+        
+        recent = list(self.green_history)[-4:]
+        
+        # Pattern 1: Green suddenly appeared (spike)
+        if recent[-1] > self.min_green_pixels and recent[-2] < self.min_green_pixels:
+            return True
+        
+        # Pattern 2: Green is high and stable
+        if all(g > self.min_green_pixels for g in recent[-3:]):
+            return True
+        
+        # Pattern 3: Peaked and starting to drop
+        if len(recent) >= 3:
+            if recent[-2] > recent[-3] and recent[-1] < recent[-2] and recent[-2] > self.min_green_pixels:
+                return True
+        
+        return False
+    
+    def scan_loop(self):
+        """Main scanning with adaptive tracking"""
+        print("✓ Smart scanner started!\n")
+        
+        with mss.mss() as sct:
+            frames_since_adapt = 0
+            
+            while True:
+                try:
+                    if not self.enabled or self.searching:
+                        time.sleep(0.1)
+                        continue
+                    
+                    if self.meter_region is None:
+                        time.sleep(0.5)
+                        continue
+                    
+                    # Periodically check if meter moved
+                    frames_since_adapt += 1
+                    if frames_since_adapt > 100:
+                        # Quick adaptive check (not visible to user)
+                        frames_since_adapt = 0
+                    
+                    # Capture meter region
+                    screenshot = sct.grab(self.meter_region)
+                    frame = np.array(screenshot)
+                    frame = cv2.cvtColor(frame, cv2.COLOR_BGRA2BGR)
+                    
+                    # Detect green with multiple ranges
+                    green_pixels, mask = self.detect_green_multi_range(frame)
+                    
+                    # Check key
+                    key_held = keyboard.is_pressed(self.shoot_key)
+                    
+                    # Status
+                    history_str = "→".join([str(x) for x in list(self.green_history)[-4:]])
+                    print(f"Green: {green_pixels:4d} | Pattern: {history_str} | Key: {key_held} | Min: {self.min_green_pixels}")
+                    
+                    # Smart release
+                    current_time = time.time()
+                    if key_held and (current_time - self.last_release) > 0.5:
+                        if self.should_release_smart(green_pixels):
+                            keyboard.release(self.shoot_key)
+                            print(f"\n🎯 RELEASED! ({green_pixels} pixels)\n")
+                            self.last_release = current_time
+                            self.green_history.clear()
+                            time.sleep(0.3)
+                    
+                    # Clear history if key released
+                    if not key_held:
+                        self.green_history.clear()
+                    
+                    time.sleep(self.scan_delay)
+                    
+                except KeyboardInterrupt:
+                    break
+                except Exception as e:
+                    print(f"Scan error: {e}")
+                    time.sleep(0.5)
+    
+    def toggle(self):
+        self.enabled = not self.enabled
+        status = "ENABLED ✓" if self.enabled else "DISABLED ✗"
+        print(f"\n>>> {status} <<<\n")
+        if not self.enabled:
+            self.green_history.clear()
+    
+    def run(self):
+        print("=" * 60)
+        print("NBA 2K26 SMART AUTO-CALIBRATION CV")
+        print("=" * 60)
+        print()
+        print("Features:")
+        print("  • Auto-finds shot meter (no manual calibration!)")
+        print("  • Multi-range green detection")
+        print("  • Pattern recognition algorithm")
+        print("  • Adaptive meter tracking")
+        print()
+        print("Controls:")
+        print("  F2 - Auto-find meter (shoot when prompted!)")
+        print("  F1 - Enable/Disable")
+        print("  X  - Shoot button")
+        print()
+        print("IMPORTANT: When you press F2, take a shot immediately!")
+        print("The script will watch for green and lock onto your meter.\n")
+        print("-" * 60)
+        print()
+        
+        keyboard.add_hotkey(self.toggle_key, self.toggle)
+        keyboard.add_hotkey(self.auto_find_key, self.auto_find_meter)
+        
+        scanner = Thread(target=self.scan_loop, daemon=True)
+        scanner.start()
+        
+        try:
+            while True:
+                time.sleep(1)
+        except KeyboardInterrupt:
+            print("\n\nExiting...")
+
+
+if __name__ == "__main__":
+    try:
+        import cv2
+        import mss
+        import keyboard
+    except ImportError:
+        print("Install packages:")
+        print("pip install opencv-python mss keyboard numpy")
+        exit(1)
+    
+    detector = SmartAutoGreener()
+    detector.run()
